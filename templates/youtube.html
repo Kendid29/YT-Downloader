@@ -1,10 +1,17 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="id">
 
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Youtube Downloader</title>
+    <title>YouTube Downloader - Download Video MP4 & Audio MP3</title>
+    <meta name="description" content="Download video YouTube MP4 (144p hingga 1080p) dan konversi ke audio MP3 langsung dari browser PC maupun HP secara cepat dan gratis.">
+    <meta name="robots" content="index, follow">
+    <link rel="canonical" href="{{ request.url_root }}">
+    <meta property="og:title" content="YouTube Downloader - Download Video MP4 & Audio MP3">
+    <meta property="og:description" content="Download video YouTube MP4 (144p-1080p) dan MP3 langsung dari browser PC maupun HP.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="{{ request.url_root }}">
     <style>
         * {
             margin: 0;
@@ -15,6 +22,7 @@
 
         body {
             text-align: center;
+            padding: 0 16px;
         }
 
 
@@ -26,6 +34,15 @@
             padding: 10px;
             border: #3498db 2px solid;
             width: 40%;
+            max-width: 500px;
+            box-sizing: border-box;
+        }
+
+        @media (max-width: 600px) {
+            input {
+                width: 100%;
+                margin-bottom: 10px;
+            }
         }
 
 
@@ -35,6 +52,17 @@
 
         .clickable {
             background-color: #3498db;
+            color: black;
+            border-radius: 10px;
+            font-size: 1em;
+            color: white;
+            padding: 10px;
+            cursor: pointer;
+
+        }
+
+        #convert_button {
+            background-color: green;
             color: black;
             border-radius: 10px;
             font-size: 1em;
@@ -57,6 +85,71 @@
             color: #081b28;
         }
 
+        .progress-wrapper {
+            display: none;
+            width: 80%;
+            max-width: 500px;
+            margin: 12px auto;
+        }
+
+        .progress-container {
+            width: 100%;
+            height: 24px;
+            background-color: #e6eef5;
+            border-radius: 12px;
+            overflow: hidden;
+            box-shadow: inset 0 1px 3px rgba(0, 0, 0, 0.12);
+        }
+
+        .progress-bar {
+            width: 0%;
+            height: 100%;
+            background: linear-gradient(90deg, #3498db, #2ecc71);
+            border-radius: 12px;
+            transition: width 0.25s ease;
+            color: white;
+            font-size: 0.85em;
+            font-weight: 700;
+            line-height: 24px;
+            text-align: center;
+        }
+
+        .video-preview {
+            display: none;
+            width: 90%;
+            max-width: 420px;
+            margin: 18px auto 6px;
+            padding: 12px;
+            background-color: #f7fafd;
+            border: 1px solid #d9e8f6;
+            border-radius: 12px;
+            box-sizing: border-box;
+            text-align: left;
+        }
+
+        .video-preview img {
+            width: 100%;
+            aspect-ratio: 16 / 9;
+            object-fit: cover;
+            border-radius: 8px;
+            display: block;
+            background-color: #e6eef5;
+        }
+
+        .video-title {
+            margin-top: 10px;
+            color: #081b28;
+            font-size: 0.98em;
+            font-weight: 700;
+            line-height: 1.35;
+        }
+
+        .video-meta {
+            margin-top: 4px;
+            color: #5a6e7f;
+            font-size: 0.85em;
+        }
+
         a {
             display: none;
             position: relative;
@@ -71,12 +164,25 @@
     <h1>Youtube Downloader</h1>
     <br><br>
     <input id="url" type="url" placeholder="URL">
-    <select id="format" class="clickable">
-        <option value="mp4">MP4</option>                   <option value="mp3">MP3</option>
-
+    <select id="format" class="clickable" onchange="toggleQualitySelect()">
+        <option value="mp4">MP4</option>
+        <option value="mp3">MP3</option>
     </select>
-    <button onclick="download()" class="clickable">Convert</button>
+    <select id="quality" class="clickable">
+        <option value="360">360p</option>
+    </select>
+    <button id="convert_button" onclick="download()" class="clickable">Download</button>
+    <div class="video-preview" id="video_preview">
+        <img id="video_thumbnail" alt="Video thumbnail">
+        <div class="video-title" id="video_title"></div>
+        <div class="video-meta" id="video_meta"></div>
+    </div>
     <div id="response"> </div>
+    <div class="progress-wrapper" id="progress_wrapper">
+        <div class="progress-container">
+            <div class="progress-bar" id="progress_bar">0%</div>
+        </div>
+    </div>
 
     <a href="{{url_for('youtube_download')}}" class="clickable" id="download_button">Download</a>
 </body>
@@ -85,38 +191,236 @@
 <script>
     const responseDiv = document.getElementById('response');
     const downloadButton = document.getElementById('download_button');
+    const progressWrapper = document.getElementById('progress_wrapper');
+    const progressBar = document.getElementById('progress_bar');
+    const convertButton = document.getElementById('convert_button');
+    const qualitySelect = document.getElementById('quality');
+    const formatSelect = document.getElementById('format');
+    const urlInput = document.getElementById('url');
+    const videoPreview = document.getElementById('video_preview');
+    const videoThumbnail = document.getElementById('video_thumbnail');
+    const videoTitleDiv = document.getElementById('video_title');
+    const videoMetaDiv = document.getElementById('video_meta');
+    let pollTimer = null;
+    let infoDebounce = null;
+    let lastCheckedUrl = '';
 
+    function isYoutubeUrl(val) {
+        return val.includes('youtube.com/') || val.includes('youtu.be/');
+    }
 
-    function download() {
-        url = document.querySelector('#url').value;
-        if (url === '') {
-            responseDiv.innerHTML = 'Please enter a valid URL';
+    function extractYoutubeId(url) {
+        const match = url.match(/(?:youtube\.com\/(?:watch\?v=|shorts\/|embed\/)|youtu\.be\/)([A-Za-z0-9_-]{11})/);
+        return match ? match[1] : null;
+    }
+
+    function formatDuration(seconds) {
+        if (!seconds && seconds !== 0) return '';
+        const mins = Math.floor(seconds / 60);
+        const secs = Math.floor(seconds % 60);
+        const hrs = Math.floor(mins / 60);
+        if (hrs > 0) {
+            return hrs + ':' + String(mins % 60).padStart(2, '0') + ':' + String(secs).padStart(2, '0');
+        }
+        return mins + ':' + String(secs).padStart(2, '0');
+    }
+
+    function hidePreview() {
+        videoPreview.style.display = 'none';
+        videoThumbnail.removeAttribute('src');
+        videoTitleDiv.textContent = '';
+        videoMetaDiv.textContent = '';
+    }
+
+    function toggleQualitySelect() {
+        const isMp4 = formatSelect.value === 'mp4';
+        qualitySelect.style.display = isMp4 ? 'inline-block' : 'none';
+        const val = urlInput.value.trim();
+        if (isMp4 && val && val !== lastCheckedUrl && isYoutubeUrl(val)) {
+            fetchVideoInfo();
+        }
+    }
+
+    function fetchVideoInfo() {
+        const url = urlInput.value.trim();
+        if (!url || !isYoutubeUrl(url)) {
+            hidePreview();
+            return;
         }
 
-        else {
-        
-        
-        responseDiv.innerHTML = 'Conversion'
-        fetch('{{url_for("youtube_process")}}?url=' + encodeURIComponent(url)+ '&format=' + encodeURIComponent(document.querySelector('#format').value))
-            .then(response => response.json())
+        lastCheckedUrl = url;
+
+        const vid = extractYoutubeId(url);
+        if (vid) {
+            videoThumbnail.src = 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg';
+            videoTitleDiv.textContent = 'Memuat info video...';
+            videoMetaDiv.textContent = '';
+            videoPreview.style.display = 'block';
+        }
+
+        if (formatSelect.value === 'mp4') {
+            qualitySelect.disabled = true;
+            qualitySelect.innerHTML = '<option value="360">Mengecek...</option>';
+        }
+
+        fetch('/api/yt/info?url=' + encodeURIComponent(url))
+            .then(res => res.json())
             .then(data => {
+                qualitySelect.disabled = false;
                 if (data && data.status === 'ok') {
-                    downloadButton.href = "{{url_for('youtube_download')}}?name="+ encodeURIComponent(data.name);
-                    responseDiv.innerHTML = 'Files processed successfully.';
-                    downloadButton.style.display = 'inline-block';
-                    downloadButton.click();
-                    downloadButton.style.display = 'none';
-                } else if (data && data.status === 'error') {
-                    if (data.error === 'invalid_url') {
-                        responseDiv.innerHTML = 'Invalid URL';
+                    if (data.thumbnail) {
+                        videoThumbnail.src = data.thumbnail;
+                    }
+                    videoTitleDiv.textContent = data.title || '';
+                    const parts = [];
+                    if (data.author) parts.push(data.author);
+                    const dur = formatDuration(data.length);
+                    if (dur) parts.push(dur);
+                    videoMetaDiv.textContent = parts.join(' • ');
+                    videoPreview.style.display = 'block';
+
+                    if (Array.isArray(data.qualities) && data.qualities.length > 0) {
+                        qualitySelect.innerHTML = '';
+                        data.qualities.forEach(q => {
+                            const opt = document.createElement('option');
+                            opt.value = q.height;
+                            opt.textContent = q.label;
+                            qualitySelect.appendChild(opt);
+                        });
+                        const preferred = data.qualities.find(q => q.height === 360)
+                            || data.qualities.find(q => q.height <= 360)
+                            || data.qualities[data.qualities.length - 1];
+                        if (preferred) {
+                            qualitySelect.value = String(preferred.height);
+                        }
                     } else {
-                        responseDiv.innerHTML = 'Error during conversion. '+data.error;
+                        qualitySelect.innerHTML = '<option value="360">360p</option>';
                     }
                 } else {
-                    responseDiv.innerHTML = 'Invalid response from the server.';
+                    if (!vid) hidePreview();
+                    qualitySelect.innerHTML = '<option value="360">360p</option>';
                 }
-            })}
+            })
+            .catch(() => {
+                qualitySelect.disabled = false;
+                if (!vid) hidePreview();
+                qualitySelect.innerHTML = '<option value="360">360p</option>';
+            });
+    }
 
+    urlInput.addEventListener('paste', () => {
+        clearTimeout(infoDebounce);
+        setTimeout(() => {
+            const val = urlInput.value.trim();
+            if (val && val !== lastCheckedUrl && isYoutubeUrl(val)) {
+                fetchVideoInfo();
+            }
+        }, 50);
+    });
+
+    urlInput.addEventListener('input', () => {
+        clearTimeout(infoDebounce);
+        const val = urlInput.value.trim();
+        if (!val) {
+            lastCheckedUrl = '';
+            hidePreview();
+            qualitySelect.innerHTML = '<option value="360">360p</option>';
+            return;
+        }
+        if (val !== lastCheckedUrl && isYoutubeUrl(val)) {
+            infoDebounce = setTimeout(fetchVideoInfo, 400);
+        }
+    });
+
+    function setProgress(percent) {
+        const clamped = Math.max(0, Math.min(100, Math.round(percent)));
+        progressBar.style.width = clamped + '%';
+        progressBar.textContent = clamped + '%';
+    }
+
+    function stopPolling() {
+        if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+        }
+        convertButton.disabled = false;
+    }
+
+    function download() {
+        const url = urlInput.value.trim();
+        const format = formatSelect.value;
+        const quality = qualitySelect.value || '360';
+        if (url === '') {
+            responseDiv.innerHTML = 'Please enter a valid URL';
+            return;
+        }
+
+        stopPolling();
+        convertButton.disabled = true;
+        downloadButton.style.display = 'none';
+        progressWrapper.style.display = 'block';
+        setProgress(0);
+        responseDiv.innerHTML = 'Starting...';
+
+        const processUrl = '{{url_for("youtube_process")}}?url=' + encodeURIComponent(url)
+            + '&format=' + encodeURIComponent(format)
+            + '&quality=' + encodeURIComponent(quality);
+
+        fetch(processUrl)
+            .then(response => response.json())
+            .then(data => {
+                if (!data || data.status !== 'ok' || !data.job_id) {
+                    stopPolling();
+                    progressWrapper.style.display = 'none';
+                    if (data && data.error === 'invalid_url') {
+                        responseDiv.innerHTML = 'Invalid URL';
+                    } else {
+                        responseDiv.innerHTML = 'Error during conversion. ' + ((data && data.error) || '');
+                    }
+                    return;
+                }
+
+                const jobId = data.job_id;
+                pollTimer = setInterval(() => {
+                    fetch('/api/yt/progress/' + encodeURIComponent(jobId))
+                        .then(res => res.json())
+                        .then(job => {
+                            if (!job) return;
+                            if (typeof job.progress === 'number') {
+                                setProgress(job.progress);
+                            }
+                            if (job.message) {
+                                responseDiv.innerHTML = job.message;
+                            }
+
+                            if (job.status === 'done') {
+                                stopPolling();
+                                setProgress(100);
+                                downloadButton.href = "{{url_for('youtube_download')}}?name=" + encodeURIComponent(job.name);
+                                responseDiv.innerHTML = 'Files processed successfully.';
+                                downloadButton.style.display = 'inline-block';
+                                downloadButton.click();
+                                downloadButton.style.display = 'none';
+                            } else if (job.status === 'error') {
+                                stopPolling();
+                                if (job.error === 'invalid_url') {
+                                    responseDiv.innerHTML = 'Invalid URL';
+                                } else {
+                                    responseDiv.innerHTML = 'Error during conversion. ' + job.error;
+                                }
+                            }
+                        })
+                        .catch(() => {
+                            stopPolling();
+                            responseDiv.innerHTML = 'Connection lost while checking progress.';
+                        });
+                }, 400);
+            })
+            .catch(() => {
+                stopPolling();
+                progressWrapper.style.display = 'none';
+                responseDiv.innerHTML = 'Invalid response from the server.';
+            });
     }
 </script>
 

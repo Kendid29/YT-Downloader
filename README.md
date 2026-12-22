@@ -24,9 +24,10 @@ Project ini menggunakan:
 
 ## Cara Install & Menjalankan
 
-1. **Masuk ke folder project & buat virtual environment**
+1. **Clone repository & buat virtual environment**
    ```bash
-   cd youtube-downloader-website
+   git clone https://github.com/Kendid29/YT-Downloader.git
+   cd YT-Downloader
    python3 -m venv venv
    source venv/bin/activate
    ```

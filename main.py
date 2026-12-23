@@ -4,6 +4,7 @@ import yt_dlp
 import qrcode
 import socket
 import threading
+import shutil
 import uuid
 import sys
 import re
@@ -174,6 +175,17 @@ def youtube_download():
     return response
 
 
+def get_ffmpeg_location():
+    """Return directory containing ffmpeg if found in PATH or ~/bin."""
+    found = shutil.which("ffmpeg")
+    if found:
+        return os.path.dirname(found)
+    home_bin = os.path.expanduser("~/bin")
+    if os.path.isfile(os.path.join(home_bin, "ffmpeg")):
+        return home_bin
+    return None
+
+
 def _run_download_job(job_id, url, filetype, quality=360):
     """Background worker that downloads and converts the video while updating progress."""
     def progress_hook(d):
@@ -198,6 +210,8 @@ def _run_download_job(job_id, url, filetype, quality=360):
             info = ydl.extract_info(url, download=False)
         name = sanitize_filename(info.get("title", "video"))
 
+        ffmpeg_loc = get_ffmpeg_location()
+
         if filetype == "mp3":
             ydl_opts = {
                 'format': 'bestaudio/best',
@@ -215,18 +229,25 @@ def _run_download_job(job_id, url, filetype, quality=360):
         else:
             filetype = "mp4"
             max_h = max(144, min(1080, int(quality or 360)))
+            fmt = (
+                f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
+                f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
+                if ffmpeg_loc
+                else f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
+            )
             ydl_opts = {
-                'format': (
-                    f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
-                    f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
-                ),
-                'merge_output_format': 'mp4',
+                'format': fmt,
                 'outtmpl': f"{name}.%(ext)s",
                 'progress_hooks': [progress_hook],
                 'postprocessor_hooks': [postprocessor_hook],
                 'quiet': True,
                 'no_warnings': True,
             }
+            if ffmpeg_loc:
+                ydl_opts['merge_output_format'] = 'mp4'
+
+        if ffmpeg_loc:
+            ydl_opts['ffmpeg_location'] = ffmpeg_loc
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
             ydl.download([url])

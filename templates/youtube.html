@@ -150,6 +150,41 @@
             font-size: 0.85em;
         }
 
+        .download-options {
+            display: none;
+            width: 90%;
+            max-width: 520px;
+            margin: 12px auto 4px;
+            gap: 8px;
+            flex-wrap: wrap;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .quality-btn {
+            background-color: #2ecc71;
+            color: white;
+            border-radius: 10px;
+            font-size: 0.92em;
+            font-weight: 600;
+            padding: 9px 14px;
+            cursor: pointer;
+        }
+
+        .quality-btn:hover:not(:disabled) {
+            background-color: #27ae60;
+        }
+
+        .quality-btn:disabled {
+            opacity: 0.6;
+            cursor: not-allowed;
+        }
+
+        .options-status {
+            color: #5a6e7f;
+            font-size: 0.9em;
+        }
+
         a {
             display: none;
             position: relative;
@@ -164,19 +199,16 @@
     <h1>Youtube Downloader</h1>
     <br><br>
     <input id="url" type="url" placeholder="URL">
-    <select id="format" class="clickable" onchange="toggleQualitySelect()">
+    <select id="format" class="clickable" onchange="onFormatChange()">
         <option value="mp4">MP4</option>
         <option value="mp3">MP3</option>
     </select>
-    <select id="quality" class="clickable">
-        <option value="360">360p</option>
-    </select>
-    <button id="convert_button" onclick="download()" class="clickable">Download</button>
     <div class="video-preview" id="video_preview">
         <img id="video_thumbnail" alt="Video thumbnail">
         <div class="video-title" id="video_title"></div>
         <div class="video-meta" id="video_meta"></div>
     </div>
+    <div class="download-options" id="download_options"></div>
     <div id="response"> </div>
     <div class="progress-wrapper" id="progress_wrapper">
         <div class="progress-container">
@@ -193,17 +225,17 @@
     const downloadButton = document.getElementById('download_button');
     const progressWrapper = document.getElementById('progress_wrapper');
     const progressBar = document.getElementById('progress_bar');
-    const convertButton = document.getElementById('convert_button');
-    const qualitySelect = document.getElementById('quality');
     const formatSelect = document.getElementById('format');
     const urlInput = document.getElementById('url');
     const videoPreview = document.getElementById('video_preview');
     const videoThumbnail = document.getElementById('video_thumbnail');
     const videoTitleDiv = document.getElementById('video_title');
     const videoMetaDiv = document.getElementById('video_meta');
+    const downloadOptionsDiv = document.getElementById('download_options');
     let eventSource = null;
     let infoDebounce = null;
     let lastCheckedUrl = '';
+    let currentQualities = null;
 
     function isYoutubeUrl(val) {
         return val.includes('youtube.com/') || val.includes('youtu.be/');
@@ -230,14 +262,64 @@
         videoThumbnail.removeAttribute('src');
         videoTitleDiv.textContent = '';
         videoMetaDiv.textContent = '';
+        downloadOptionsDiv.style.display = 'none';
+        downloadOptionsDiv.innerHTML = '';
+        currentQualities = null;
     }
 
-    function toggleQualitySelect() {
-        const isMp4 = formatSelect.value === 'mp4';
-        qualitySelect.style.display = isMp4 ? 'inline-block' : 'none';
-        const val = urlInput.value.trim();
-        if (isMp4 && val && val !== lastCheckedUrl && isYoutubeUrl(val)) {
+    function setOptionButtonsDisabled(disabled) {
+        downloadOptionsDiv.querySelectorAll('button').forEach(btn => {
+            btn.disabled = disabled;
+        });
+    }
+
+    function renderDownloadOptions() {
+        const url = urlInput.value.trim();
+        if (!url || !isYoutubeUrl(url)) {
+            downloadOptionsDiv.style.display = 'none';
+            downloadOptionsDiv.innerHTML = '';
+            return;
+        }
+
+        downloadOptionsDiv.style.display = 'flex';
+        downloadOptionsDiv.innerHTML = '';
+
+        if (formatSelect.value === 'mp3') {
+            const btn = document.createElement('button');
+            btn.className = 'quality-btn';
+            btn.textContent = 'Download MP3';
+            btn.onclick = () => startDownload('mp3', 360);
+            downloadOptionsDiv.appendChild(btn);
+            return;
+        }
+
+        if (currentQualities === null) {
+            const span = document.createElement('span');
+            span.className = 'options-status';
+            span.textContent = 'Memuat pilihan download...';
+            downloadOptionsDiv.appendChild(span);
+            return;
+        }
+
+        const list = currentQualities.length > 0
+            ? [...currentQualities].sort((a, b) => a.height - b.height)
+            : [{ height: 360, label: '360p' }];
+
+        list.forEach(q => {
+            const btn = document.createElement('button');
+            btn.className = 'quality-btn';
+            btn.textContent = q.label;
+            btn.onclick = () => startDownload('mp4', q.height);
+            downloadOptionsDiv.appendChild(btn);
+        });
+    }
+
+    function onFormatChange() {
+        const url = urlInput.value.trim();
+        if (formatSelect.value === 'mp4' && url && isYoutubeUrl(url) && currentQualities === null) {
             fetchVideoInfo();
+        } else {
+            renderDownloadOptions();
         }
     }
 
@@ -248,15 +330,19 @@
             return;
         }
 
+        if (url !== lastCheckedUrl) {
+            currentQualities = null;
+        }
         lastCheckedUrl = url;
 
         const vid = extractYoutubeId(url);
         if (vid) {
             videoThumbnail.src = 'https://i.ytimg.com/vi/' + vid + '/hqdefault.jpg';
-            videoTitleDiv.textContent = 'Memuat info video...';
-            videoMetaDiv.textContent = '';
+            if (!videoTitleDiv.textContent) videoTitleDiv.textContent = 'Memuat info video...';
             videoPreview.style.display = 'block';
         }
+
+        renderDownloadOptions();
 
         // Fast oEmbed preview (<300ms)
         fetch('/api/yt/preview?url=' + encodeURIComponent(url))
@@ -275,13 +361,10 @@
             return;
         }
 
-        qualitySelect.disabled = true;
-        qualitySelect.innerHTML = '<option value="360">Mengecek...</option>';
-
         fetch('/api/yt/info?url=' + encodeURIComponent(url))
             .then(res => res.json())
             .then(data => {
-                qualitySelect.disabled = false;
+                if (urlInput.value.trim() !== url) return;
                 if (data && data.status === 'ok') {
                     if (data.thumbnail) {
                         videoThumbnail.src = data.thumbnail;
@@ -294,32 +377,18 @@
                     videoMetaDiv.textContent = parts.join(' • ');
                     videoPreview.style.display = 'block';
 
-                    if (Array.isArray(data.qualities) && data.qualities.length > 0) {
-                        qualitySelect.innerHTML = '';
-                        data.qualities.forEach(q => {
-                            const opt = document.createElement('option');
-                            opt.value = q.height;
-                            opt.textContent = q.label;
-                            qualitySelect.appendChild(opt);
-                        });
-                        const preferred = data.qualities.find(q => q.height === 360)
-                            || data.qualities.find(q => q.height <= 360)
-                            || data.qualities[data.qualities.length - 1];
-                        if (preferred) {
-                            qualitySelect.value = String(preferred.height);
-                        }
-                    } else {
-                        qualitySelect.innerHTML = '<option value="360">360p</option>';
-                    }
+                    currentQualities = Array.isArray(data.qualities) ? data.qualities : [];
                 } else {
                     if (!vid) hidePreview();
-                    qualitySelect.innerHTML = '<option value="360">360p</option>';
+                    currentQualities = [];
                 }
+                renderDownloadOptions();
             })
             .catch(() => {
-                qualitySelect.disabled = false;
+                if (urlInput.value.trim() !== url) return;
                 if (!vid) hidePreview();
-                qualitySelect.innerHTML = '<option value="360">360p</option>';
+                currentQualities = [];
+                renderDownloadOptions();
             });
     }
 
@@ -339,7 +408,6 @@
         if (!val) {
             lastCheckedUrl = '';
             hidePreview();
-            qualitySelect.innerHTML = '<option value="360">360p</option>';
             return;
         }
         if (val !== lastCheckedUrl && isYoutubeUrl(val)) {
@@ -358,20 +426,18 @@
             eventSource.close();
             eventSource = null;
         }
-        convertButton.disabled = false;
+        setOptionButtonsDisabled(false);
     }
 
-    function download() {
+    function startDownload(format, quality) {
         const url = urlInput.value.trim();
-        const format = formatSelect.value;
-        const quality = qualitySelect.value || '360';
         if (url === '') {
             responseDiv.innerHTML = 'Please enter a valid URL';
             return;
         }
 
         stopStream();
-        convertButton.disabled = true;
+        setOptionButtonsDisabled(true);
         downloadButton.style.display = 'none';
         progressWrapper.style.display = 'block';
         setProgress(0);
@@ -379,7 +445,7 @@
 
         const streamUrl = '/api/yt/stream?url=' + encodeURIComponent(url)
             + '&format=' + encodeURIComponent(format)
-            + '&quality=' + encodeURIComponent(quality);
+            + '&quality=' + encodeURIComponent(quality || 360);
 
         eventSource = new EventSource(streamUrl);
         eventSource.onmessage = (event) => {

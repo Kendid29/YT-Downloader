@@ -289,13 +289,18 @@ def _build_ydl_opts(outtmpl, filetype, quality, progress_hook, postprocessor_hoo
         }
     else:
         max_h = max(144, min(1080, int(quality or 360)))
-        needs_merge = max_h > 360 and ffmpeg_loc is not None
-        fmt = (
-            f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
-            f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
-            if needs_merge
-            else f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
-        )
+        if max_h <= 360:
+            fmt = (
+                f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]/'
+                f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
+                f'bestvideo[height<={max_h}]+bestaudio/best'
+            )
+        else:
+            fmt = (
+                f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
+                f'bestvideo[height<={max_h}]+bestaudio/'
+                f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]/best'
+            )
         ydl_opts = {
             'format': fmt,
             'outtmpl': outtmpl,
@@ -305,7 +310,7 @@ def _build_ydl_opts(outtmpl, filetype, quality, progress_hook, postprocessor_hoo
             'quiet': True,
             'no_warnings': True,
         }
-        if needs_merge:
+        if ffmpeg_loc:
             ydl_opts['merge_output_format'] = 'mp4'
 
     if ffmpeg_loc:

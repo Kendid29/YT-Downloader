@@ -6,7 +6,6 @@ import socket
 import threading
 import tempfile
 import shutil
-import time
 import json
 import uuid
 import sys
@@ -182,7 +181,7 @@ def yt_info():
     if not url:
         return jsonify({'status': "error", "error": "missing_url"})
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'noplaylist': True}) as ydl:
+        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
             info = ydl.extract_info(url, download=False)
         return jsonify({
             'status': "ok",
@@ -205,29 +204,13 @@ def yt_info():
 def youtube_download():
     """Download the file"""
     name = os.path.basename(request.args.get('name', ''))
-    download_name = os.path.basename(request.args.get('download_name', '')) or name
     file_path = os.path.join(DOWNLOADS_DIR, name)
     if not name or not os.path.exists(file_path):
         return jsonify({"status": "error", "error": "file_not_found"}), 404
-    response = send_file(file_path, as_attachment=True, download_name=download_name)
+    response = send_file(file_path, as_attachment=True)
     os.remove(file_path)
 
     return response
-
-
-def cleanup_old_files(max_age_seconds=3600):
-    """Remove stale job and download files older than max_age_seconds."""
-    now = time.time()
-    for folder in (JOBS_DIR, DOWNLOADS_DIR):
-        try:
-            for entry in os.scandir(folder):
-                if entry.is_file() and (now - entry.stat().st_mtime) > max_age_seconds:
-                    try:
-                        os.remove(entry.path)
-                    except OSError:
-                        pass
-        except OSError:
-            pass
 
 
 def get_ffmpeg_location():
@@ -261,14 +244,17 @@ def _run_download_job(job_id, url, filetype, quality=360):
 
     try:
         update_job(job_id, progress=2, message="Fetching video info...")
+        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
+            info = ydl.extract_info(url, download=False)
+        name = sanitize_filename(info.get("title", "video"))
+
         ffmpeg_loc = get_ffmpeg_location()
-        outtmpl = os.path.join(DOWNLOADS_DIR, f"{job_id}.%(ext)s")
+        outtmpl = os.path.join(DOWNLOADS_DIR, f"{name}.%(ext)s")
 
         if filetype == "mp3":
             ydl_opts = {
                 'format': 'bestaudio/best',
                 'outtmpl': outtmpl,
-                'noplaylist': True,
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
@@ -291,7 +277,6 @@ def _run_download_job(job_id, url, filetype, quality=360):
             ydl_opts = {
                 'format': fmt,
                 'outtmpl': outtmpl,
-                'noplaylist': True,
                 'progress_hooks': [progress_hook],
                 'postprocessor_hooks': [postprocessor_hook],
                 'quiet': True,
@@ -304,15 +289,13 @@ def _run_download_job(job_id, url, filetype, quality=360):
             ydl_opts['ffmpeg_location'] = ffmpeg_loc
 
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
+            ydl.download([url])
 
-        title = sanitize_filename((info or {}).get("title", "video"))
         update_job(
             job_id,
             status="done",
             progress=100,
-            name=f"{job_id}.{filetype}",
-            download_name=f"{title}.{filetype}",
+            name=f"{name}.{filetype}",
             message="Files processed successfully."
         )
 
@@ -344,7 +327,6 @@ def youtube_process():
     if not url:
         return jsonify({"status": "error", "error": "invalid_url"})
 
-    cleanup_old_files()
     job_id = uuid.uuid4().hex
     update_job(
         job_id,

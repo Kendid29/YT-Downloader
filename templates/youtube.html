@@ -396,10 +396,7 @@
                             if (job.status === 'done') {
                                 stopPolling();
                                 setProgress(100);
-                                downloadButton.href = "{{url_for('youtube_download')}}?name="
-                                    + encodeURIComponent(job.name)
-                                    + "&download_name="
-                                    + encodeURIComponent(job.download_name || job.name);
+                                downloadButton.href = "{{url_for('youtube_download')}}?name=" + encodeURIComponent(job.name);
                                 responseDiv.innerHTML = 'Files processed successfully.';
                                 downloadButton.style.display = 'inline-block';
                                 downloadButton.click();
@@ -417,7 +414,7 @@
                             stopPolling();
                             responseDiv.innerHTML = 'Connection lost while checking progress.';
                         });
-                }, 900);
+                }, 400);
             })
             .catch(() => {
                 stopPolling();

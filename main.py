@@ -4,7 +4,9 @@ import yt_dlp
 import qrcode
 import socket
 import threading
+import tempfile
 import shutil
+import json
 import uuid
 import sys
 import re
@@ -13,15 +15,50 @@ import os
 
 app = Flask(__name__)
 
-jobs = {}
+JOBS_DIR = os.path.join(tempfile.gettempdir(), "yt_dl_jobs")
+DOWNLOADS_DIR = os.path.join(tempfile.gettempdir(), "yt_dl_files")
+os.makedirs(JOBS_DIR, exist_ok=True)
+os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 jobs_lock = threading.Lock()
 
 
-def update_job(job_id, **kwargs):
-    """Thread-safe update for a download job's state."""
+def _job_path(job_id):
+    if not re.fullmatch(r'[0-9a-f]{32}', job_id or ''):
+        return None
+    return os.path.join(JOBS_DIR, f"{job_id}.json")
+
+
+def read_job(job_id):
+    """Read a download job's state from disk."""
+    path = _job_path(job_id)
+    if not path or not os.path.exists(path):
+        return None
     with jobs_lock:
-        if job_id in jobs:
-            jobs[job_id].update(kwargs)
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, json.JSONDecodeError):
+            return None
+
+
+def update_job(job_id, **kwargs):
+    """Atomically update a download job's state on disk."""
+    path = _job_path(job_id)
+    if not path:
+        return
+    with jobs_lock:
+        data = {}
+        if os.path.exists(path):
+            try:
+                with open(path, 'r', encoding='utf-8') as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                data = {}
+        data.update(kwargs)
+        tmp_path = f"{path}.{threading.get_ident()}.tmp"
+        with open(tmp_path, 'w', encoding='utf-8') as f:
+            json.dump(data, f)
+        os.replace(tmp_path, path)
 
 
 def get_local_ip():
@@ -167,10 +204,11 @@ def yt_info():
 def youtube_download():
     """Download the file"""
     name = os.path.basename(request.args.get('name', ''))
-    if not name or not os.path.exists(name):
+    file_path = os.path.join(DOWNLOADS_DIR, name)
+    if not name or not os.path.exists(file_path):
         return jsonify({"status": "error", "error": "file_not_found"}), 404
-    response = send_file(os.path.abspath(name), as_attachment=True)
-    os.remove(name)
+    response = send_file(file_path, as_attachment=True)
+    os.remove(file_path)
 
     return response
 
@@ -211,11 +249,12 @@ def _run_download_job(job_id, url, filetype, quality=360):
         name = sanitize_filename(info.get("title", "video"))
 
         ffmpeg_loc = get_ffmpeg_location()
+        outtmpl = os.path.join(DOWNLOADS_DIR, f"{name}.%(ext)s")
 
         if filetype == "mp3":
             ydl_opts = {
                 'format': 'bestaudio/best',
-                'outtmpl': f"{name}.%(ext)s",
+                'outtmpl': outtmpl,
                 'postprocessors': [{
                     'key': 'FFmpegExtractAudio',
                     'preferredcodec': 'mp3',
@@ -237,7 +276,7 @@ def _run_download_job(job_id, url, filetype, quality=360):
             )
             ydl_opts = {
                 'format': fmt,
-                'outtmpl': f"{name}.%(ext)s",
+                'outtmpl': outtmpl,
                 'progress_hooks': [progress_hook],
                 'postprocessor_hooks': [postprocessor_hook],
                 'quiet': True,
@@ -289,14 +328,14 @@ def youtube_process():
         return jsonify({"status": "error", "error": "invalid_url"})
 
     job_id = uuid.uuid4().hex
-    with jobs_lock:
-        jobs[job_id] = {
-            "status": "processing",
-            "progress": 0,
-            "message": "Starting...",
-            "name": None,
-            "error": None,
-        }
+    update_job(
+        job_id,
+        status="processing",
+        progress=0,
+        message="Starting...",
+        name=None,
+        error=None,
+    )
 
     thread = threading.Thread(target=_run_download_job, args=(job_id, url, filetype, quality), daemon=True)
     thread.start()
@@ -307,11 +346,10 @@ def youtube_process():
 @app.route('/api/yt/progress/<job_id>')
 def youtube_progress(job_id):
     """Return current progress for a download job."""
-    with jobs_lock:
-        job = jobs.get(job_id)
-        if not job:
-            return jsonify({"status": "error", "error": "job_not_found"}), 404
-        return jsonify(dict(job))
+    job = read_job(job_id)
+    if not job:
+        return jsonify({"status": "error", "error": "job_not_found"}), 404
+    return jsonify(job)
 
 
 

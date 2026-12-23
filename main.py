@@ -1,11 +1,16 @@
-from flask import Flask, request, render_template, jsonify, send_file, Response
+from flask import Flask, request, render_template, jsonify, send_file, Response, stream_with_context
 from datetime import datetime, timezone
+import urllib.request
+import urllib.parse
 import yt_dlp
 import qrcode
 import socket
 import threading
 import tempfile
+import hashlib
 import shutil
+import queue
+import time
 import json
 import uuid
 import sys
@@ -17,8 +22,10 @@ app = Flask(__name__)
 
 JOBS_DIR = os.path.join(tempfile.gettempdir(), "yt_dl_jobs")
 DOWNLOADS_DIR = os.path.join(tempfile.gettempdir(), "yt_dl_files")
+INFO_CACHE_DIR = os.path.join(tempfile.gettempdir(), "yt_dl_info_cache")
 os.makedirs(JOBS_DIR, exist_ok=True)
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
+os.makedirs(INFO_CACHE_DIR, exist_ok=True)
 jobs_lock = threading.Lock()
 
 
@@ -173,17 +180,48 @@ def extract_video_qualities(formats):
     return qualities
 
 
+@app.route('/api/yt/preview')
+def yt_preview():
+    """Fast video preview via YouTube oEmbed (<300ms)."""
+    url = request.args.get('url')
+    if not url:
+        return jsonify({'status': 'error', 'error': 'missing_url'})
+    try:
+        oembed_url = 'https://www.youtube.com/oembed?url=' + urllib.parse.quote(url, safe='') + '&format=json'
+        req = urllib.request.Request(oembed_url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        return jsonify({
+            'status': 'ok',
+            'title': data.get('title'),
+            'author': data.get('author_name'),
+            'thumbnail': data.get('thumbnail_url'),
+        })
+    except Exception as e:
+        return jsonify({'status': 'error', 'error': str(e)})
+
+
 @app.route('/api/yt/info')
 def yt_info():
-    """Rest api for youtube"""
+    """Rest api for youtube with 15-min file cache."""
     url = request.args.get('url')
     print(url)
     if not url:
         return jsonify({'status': "error", "error": "missing_url"})
+
+    cache_key = hashlib.md5(url.encode('utf-8')).hexdigest()
+    cache_path = os.path.join(INFO_CACHE_DIR, f"{cache_key}.json")
+    if os.path.exists(cache_path) and (time.time() - os.path.getmtime(cache_path)) < 900:
+        try:
+            with open(cache_path, 'r', encoding='utf-8') as f:
+                return jsonify(json.load(f))
+        except (OSError, json.JSONDecodeError):
+            pass
+
     try:
-        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True}) as ydl:
+        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'noplaylist': True}) as ydl:
             info = ydl.extract_info(url, download=False)
-        return jsonify({
+        payload = {
             'status': "ok",
             "title": info.get("title"),
             "views": info.get("view_count"),
@@ -195,7 +233,13 @@ def yt_info():
             "url": info.get("webpage_url"),
             "raiting": None,
             "qualities": extract_video_qualities(info.get("formats", []))
-        })
+        }
+        try:
+            with open(cache_path, 'w', encoding='utf-8') as f:
+                json.dump(payload, f)
+        except OSError:
+            pass
+        return jsonify(payload)
     except Exception as e:
         return jsonify({'status': "error", "error": str(e)})
 
@@ -204,10 +248,11 @@ def yt_info():
 def youtube_download():
     """Download the file"""
     name = os.path.basename(request.args.get('name', ''))
+    download_name = os.path.basename(request.args.get('download_name', '')) or name
     file_path = os.path.join(DOWNLOADS_DIR, name)
     if not name or not os.path.exists(file_path):
         return jsonify({"status": "error", "error": "file_not_found"}), 404
-    response = send_file(file_path, as_attachment=True)
+    response = send_file(file_path, as_attachment=True, download_name=download_name)
     os.remove(file_path)
 
     return response
@@ -222,6 +267,133 @@ def get_ffmpeg_location():
     if os.path.isfile(os.path.join(home_bin, "ffmpeg")):
         return home_bin
     return None
+
+
+def _build_ydl_opts(outtmpl, filetype, quality, progress_hook, postprocessor_hook):
+    """Build fast yt-dlp options (no ffmpeg merge for <=360p MP4; 128kbps m4a->mp3)."""
+    ffmpeg_loc = get_ffmpeg_location()
+    if filetype == "mp3":
+        ydl_opts = {
+            'format': 'bestaudio[ext=m4a]/bestaudio/best',
+            'outtmpl': outtmpl,
+            'noplaylist': True,
+            'postprocessors': [{
+                'key': 'FFmpegExtractAudio',
+                'preferredcodec': 'mp3',
+                'preferredquality': '128',
+            }],
+            'progress_hooks': [progress_hook],
+            'postprocessor_hooks': [postprocessor_hook],
+            'quiet': True,
+            'no_warnings': True,
+        }
+    else:
+        max_h = max(144, min(1080, int(quality or 360)))
+        needs_merge = max_h > 360 and ffmpeg_loc is not None
+        fmt = (
+            f'bestvideo[height<={max_h}][ext=mp4]+bestaudio[ext=m4a]/'
+            f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
+            if needs_merge
+            else f'best[height<={max_h}][ext=mp4]/best[height<={max_h}]'
+        )
+        ydl_opts = {
+            'format': fmt,
+            'outtmpl': outtmpl,
+            'noplaylist': True,
+            'progress_hooks': [progress_hook],
+            'postprocessor_hooks': [postprocessor_hook],
+            'quiet': True,
+            'no_warnings': True,
+        }
+        if needs_merge:
+            ydl_opts['merge_output_format'] = 'mp4'
+
+    if ffmpeg_loc:
+        ydl_opts['ffmpeg_location'] = ffmpeg_loc
+    return ydl_opts
+
+
+@app.route('/api/yt/stream')
+def youtube_stream():
+    """Single-request SSE stream for download & conversion progress."""
+    url = request.args.get("url")
+    filetype = "mp3" if request.args.get("format") == "mp3" else "mp4"
+    raw_quality = request.args.get("quality", "360")
+    try:
+        quality = max(144, min(1080, int(raw_quality)))
+    except ValueError:
+        quality = 360
+
+    def generate():
+        if not url:
+            yield f"data: {json.dumps({'status': 'error', 'error': 'invalid_url'})}\n\n"
+            return
+
+        q = queue.Queue()
+        file_id = uuid.uuid4().hex
+        outtmpl = os.path.join(DOWNLOADS_DIR, f"{file_id}.%(ext)s")
+
+        def emit(payload):
+            q.put(payload)
+
+        def progress_hook(d):
+            if d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate")
+                downloaded = d.get("downloaded_bytes", 0)
+                if total:
+                    pct = min(95, round(downloaded / total * 95, 1))
+                    emit({"status": "processing", "progress": pct, "message": f"Downloading... {int(pct)}%"})
+                else:
+                    emit({"status": "processing", "message": "Downloading..."})
+            elif d.get("status") == "finished":
+                emit({"status": "processing", "progress": 95, "message": "Processing..."})
+
+        def postprocessor_hook(d):
+            if d.get("status") == "started":
+                emit({"status": "processing", "progress": 97, "message": "Converting..."})
+
+        def worker():
+            try:
+                emit({"status": "processing", "progress": 2, "message": "Fetching video info..."})
+                ydl_opts = _build_ydl_opts(outtmpl, filetype, quality, progress_hook, postprocessor_hook)
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                title = sanitize_filename((info or {}).get("title", "video"))
+                emit({
+                    "status": "done",
+                    "progress": 100,
+                    "name": f"{file_id}.{filetype}",
+                    "download_name": f"{title}.{filetype}",
+                    "message": "Files processed successfully."
+                })
+            except yt_dlp.utils.DownloadError as e:
+                err_msg = str(e)
+                if "is not a valid URL" in err_msg or "Unsupported URL" in err_msg:
+                    emit({"status": "error", "error": "invalid_url"})
+                else:
+                    emit({"status": "error", "error": err_msg})
+            except Exception as e:
+                emit({"status": "error", "error": str(e)})
+            finally:
+                q.put(None)
+
+        threading.Thread(target=worker, daemon=True).start()
+
+        while True:
+            try:
+                item = q.get(timeout=15)
+            except queue.Empty:
+                yield ": keepalive\n\n"
+                continue
+            if item is None:
+                break
+            yield f"data: {json.dumps(item)}\n\n"
+
+    return Response(
+        stream_with_context(generate()),
+        mimetype='text/event-stream',
+        headers={'Cache-Control': 'no-cache', 'X-Accel-Buffering': 'no'}
+    )
 
 
 def _run_download_job(job_id, url, filetype, quality=360):

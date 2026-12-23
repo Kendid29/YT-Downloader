@@ -201,7 +201,7 @@
     const videoThumbnail = document.getElementById('video_thumbnail');
     const videoTitleDiv = document.getElementById('video_title');
     const videoMetaDiv = document.getElementById('video_meta');
-    let pollTimer = null;
+    let eventSource = null;
     let infoDebounce = null;
     let lastCheckedUrl = '';
 
@@ -258,10 +258,25 @@
             videoPreview.style.display = 'block';
         }
 
-        if (formatSelect.value === 'mp4') {
-            qualitySelect.disabled = true;
-            qualitySelect.innerHTML = '<option value="360">Mengecek...</option>';
+        // Fast oEmbed preview (<300ms)
+        fetch('/api/yt/preview?url=' + encodeURIComponent(url))
+            .then(res => res.json())
+            .then(p => {
+                if (p && p.status === 'ok' && urlInput.value.trim() === url) {
+                    if (p.thumbnail) videoThumbnail.src = p.thumbnail;
+                    if (p.title) videoTitleDiv.textContent = p.title;
+                    if (p.author && !videoMetaDiv.textContent) videoMetaDiv.textContent = p.author;
+                    videoPreview.style.display = 'block';
+                }
+            })
+            .catch(() => {});
+
+        if (formatSelect.value !== 'mp4') {
+            return;
         }
+
+        qualitySelect.disabled = true;
+        qualitySelect.innerHTML = '<option value="360">Mengecek...</option>';
 
         fetch('/api/yt/info?url=' + encodeURIComponent(url))
             .then(res => res.json())
@@ -338,10 +353,10 @@
         progressBar.textContent = clamped + '%';
     }
 
-    function stopPolling() {
-        if (pollTimer) {
-            clearInterval(pollTimer);
-            pollTimer = null;
+    function stopStream() {
+        if (eventSource) {
+            eventSource.close();
+            eventSource = null;
         }
         convertButton.disabled = false;
     }
@@ -355,72 +370,58 @@
             return;
         }
 
-        stopPolling();
+        stopStream();
         convertButton.disabled = true;
         downloadButton.style.display = 'none';
         progressWrapper.style.display = 'block';
         setProgress(0);
         responseDiv.innerHTML = 'Starting...';
 
-        const processUrl = '{{url_for("youtube_process")}}?url=' + encodeURIComponent(url)
+        const streamUrl = '/api/yt/stream?url=' + encodeURIComponent(url)
             + '&format=' + encodeURIComponent(format)
             + '&quality=' + encodeURIComponent(quality);
 
-        fetch(processUrl)
-            .then(response => response.json())
-            .then(data => {
-                if (!data || data.status !== 'ok' || !data.job_id) {
-                    stopPolling();
-                    progressWrapper.style.display = 'none';
-                    if (data && data.error === 'invalid_url') {
-                        responseDiv.innerHTML = 'Invalid URL';
-                    } else {
-                        responseDiv.innerHTML = 'Error during conversion. ' + ((data && data.error) || '');
-                    }
-                    return;
+        eventSource = new EventSource(streamUrl);
+        eventSource.onmessage = (event) => {
+            let job = null;
+            try {
+                job = JSON.parse(event.data);
+            } catch (e) {
+                return;
+            }
+            if (!job) return;
+            if (typeof job.progress === 'number') {
+                setProgress(job.progress);
+            }
+            if (job.message) {
+                responseDiv.innerHTML = job.message;
+            }
+
+            if (job.status === 'done') {
+                stopStream();
+                setProgress(100);
+                downloadButton.href = "{{url_for('youtube_download')}}?name="
+                    + encodeURIComponent(job.name)
+                    + "&download_name="
+                    + encodeURIComponent(job.download_name || job.name);
+                responseDiv.innerHTML = 'Files processed successfully.';
+                downloadButton.style.display = 'inline-block';
+                downloadButton.click();
+                downloadButton.style.display = 'none';
+            } else if (job.status === 'error') {
+                stopStream();
+                if (job.error === 'invalid_url') {
+                    responseDiv.innerHTML = 'Invalid URL';
+                } else {
+                    responseDiv.innerHTML = 'Error during conversion. ' + job.error;
                 }
+            }
+        };
 
-                const jobId = data.job_id;
-                pollTimer = setInterval(() => {
-                    fetch('/api/yt/progress/' + encodeURIComponent(jobId))
-                        .then(res => res.json())
-                        .then(job => {
-                            if (!job) return;
-                            if (typeof job.progress === 'number') {
-                                setProgress(job.progress);
-                            }
-                            if (job.message) {
-                                responseDiv.innerHTML = job.message;
-                            }
-
-                            if (job.status === 'done') {
-                                stopPolling();
-                                setProgress(100);
-                                downloadButton.href = "{{url_for('youtube_download')}}?name=" + encodeURIComponent(job.name);
-                                responseDiv.innerHTML = 'Files processed successfully.';
-                                downloadButton.style.display = 'inline-block';
-                                downloadButton.click();
-                                downloadButton.style.display = 'none';
-                            } else if (job.status === 'error') {
-                                stopPolling();
-                                if (job.error === 'invalid_url') {
-                                    responseDiv.innerHTML = 'Invalid URL';
-                                } else {
-                                    responseDiv.innerHTML = 'Error during conversion. ' + job.error;
-                                }
-                            }
-                        })
-                        .catch(() => {
-                            stopPolling();
-                            responseDiv.innerHTML = 'Connection lost while checking progress.';
-                        });
-                }, 400);
-            })
-            .catch(() => {
-                stopPolling();
-                progressWrapper.style.display = 'none';
-                responseDiv.innerHTML = 'Invalid response from the server.';
-            });
+        eventSource.onerror = () => {
+            stopStream();
+            responseDiv.innerHTML = 'Connection lost while downloading.';
+        };
     }
 </script>
 
